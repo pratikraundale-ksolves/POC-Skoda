@@ -1,0 +1,13 @@
+# Grafana's sidecar loads every ConfigMap labelled grafana_dashboard="1".
+# Source: tools/gen_poc_overview_dashboard.py (edit that, regenerate, redeploy).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: poc-overview-dashboard
+  namespace: {{ monitoring_namespace }}
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: {{ grafana_folder | to_json }}
+data:
+  poc-overview-dashboard.json: {{ lookup('ansible.builtin.file', role_path ~ '/files/poc-overview-dashboard.json') | to_json }}

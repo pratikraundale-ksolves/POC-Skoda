@@ -1,0 +1,14 @@
+---
+# One-page overview dashboard: 1. Machines (VMs), 2. Kubernetes cluster, 3. Application.
+- name: Install / update the overview dashboard in Grafana
+  ansible.builtin.command: kubectl apply -f -
+  args:
+    stdin: "{{ lookup('ansible.builtin.template', 'dashboard-configmap.yaml.j2') }}"
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: ov_apply
+  changed_when: "' created' in ov_apply.stdout or ' configured' in ov_apply.stdout"
+
+- name: Where to find it
+  ansible.builtin.debug:
+    msg: "Grafana -> Dashboards -> 'SAVWIPL POC: Overview'  (http://{{ public_host | default(node_ip) }}:{{ grafana_nodeport }}/d/savwipl-poc-overview)"

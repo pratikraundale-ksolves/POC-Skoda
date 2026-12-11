@@ -1,0 +1,13 @@
+# Grafana's sidecar loads every ConfigMap labelled grafana_dashboard="1".
+# The grafana_folder annotation decides the folder it appears in.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sample-app-dashboard
+  namespace: {{ monitoring_namespace }}
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: {{ grafana_folder | to_json }}
+data:
+  sample-app-dashboard.json: {{ lookup('ansible.builtin.file', role_path ~ '/files/sample-app-dashboard.json') | to_json }}

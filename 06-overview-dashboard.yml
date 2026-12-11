@@ -1,0 +1,11 @@
+---
+# Step 6: the one-page overview dashboard for the POC.
+#   ansible-playbook 06-overview-dashboard.yml                       # in-house cluster
+#   ansible-playbook -i inventory/ec2-poc.ini 06-overview-dashboard.yml
+# Three sections: 1. Machines (VMs)  2. Kubernetes cluster  3. Application.
+# Edit tools/gen_poc_overview_dashboard.py, regenerate the JSON, re-run this.
+- name: Overview dashboard
+  hosts: k8s_master
+  become: true
+  roles:
+    - poc_overview_dashboard

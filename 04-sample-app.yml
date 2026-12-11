@@ -1,0 +1,15 @@
+---
+# Step 4: application monitoring.
+#   ansible-playbook 04-sample-app.yml
+#
+# Deploys the sample app (podinfo, exposes /metrics in Prometheus format) with
+# Redis as its database and a load generator, then:
+#   - ServiceMonitors  -> Prometheus scrapes the app and Redis automatically
+#   - PrometheusRule   -> AppDown, AppHighErrorRate, AppHighLatency, AppDatabaseDown
+#   - Dashboard        -> "Sample App (podinfo): Application Health" in Grafana
+
+- name: Deploy and monitor the sample application
+  hosts: k8s_master
+  become: true
+  roles:
+    - sample_app

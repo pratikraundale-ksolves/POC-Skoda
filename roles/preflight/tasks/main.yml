@@ -1,0 +1,57 @@
+---
+# Fail fast with a clear message instead of half-way through kubeadm.
+
+- name: Inventory has exactly one master and at least one worker
+  ansible.builtin.assert:
+    that:
+      - groups['k8s_master'] | default([]) | length == 1
+      - groups['k8s_workers'] | default([]) | length >= 1
+    fail_msg: "hosts.ini needs exactly ONE host in [k8s_master] and at least one in [k8s_workers]."
+  run_once: true
+
+- name: OS is Ubuntu 22.04 or newer (the roles use apt)
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Ubuntu'
+      - ansible_facts['distribution_version'] is version('22.04', '>=')
+    fail_msg: >-
+      Found {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
+      These roles support Ubuntu 22.04 / 24.04 only.
+
+- name: Enough CPU and memory
+  vars:
+    min_mem: "{{ preflight_min_mem_mb_master if inventory_hostname in groups['k8s_master'] else preflight_min_mem_mb_worker }}"
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['processor_vcpus'] | int >= preflight_min_vcpus | int
+      - ansible_facts['memtotal_mb'] | int >= min_mem | int
+    fail_msg: >-
+      {{ inventory_hostname }} has {{ ansible_facts['processor_vcpus'] }} vCPU /
+      {{ ansible_facts['memtotal_mb'] }} MB RAM; need >= {{ preflight_min_vcpus }} vCPU /
+      {{ min_mem }} MB. Lower the preflight_* values in group_vars/all.yml only for a throwaway lab.
+
+- name: Check node_ip is really an address on this VM
+  ansible.builtin.assert:
+    that:
+      - node_ip in ansible_facts['all_ipv4_addresses']
+    fail_msg: >-
+      node_ip={{ node_ip }} is not on {{ inventory_hostname }}
+      (it has {{ ansible_facts['all_ipv4_addresses'] }}). Set node_ip=... for this host in hosts.ini.
+
+- name: Every VM is unique (cloned VMs sometimes share a machine UUID)
+  ansible.builtin.assert:
+    that:
+      - uuids | length == uuids | unique | length
+    fail_msg: "Two or more VMs report the same product_uuid: {{ uuids }}. kubeadm requires unique machines."
+  vars:
+    uuids: "{{ groups['k8s_cluster'] | map('extract', hostvars, ['ansible_facts', 'product_uuid']) | list }}"
+  run_once: true
+
+- name: Pod/Service CIDRs do not contain any node IP
+  ansible.builtin.assert:
+    that:
+      - not (node_ip | ansible.utils.ipaddr(pod_network_cidr))
+      - not (node_ip | ansible.utils.ipaddr(service_cidr))
+    fail_msg: >-
+      {{ inventory_hostname }} ({{ node_ip }}) is inside pod_network_cidr {{ pod_network_cidr }}
+      or service_cidr {{ service_cidr }}. Change those in group_vars/all.yml.

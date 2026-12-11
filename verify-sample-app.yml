@@ -1,0 +1,78 @@
+---
+# Check application monitoring end to end after 04-sample-app.yml.
+#   ansible-playbook verify-sample-app.yml
+# Add -e grafana_admin_password='...' to also check the dashboard in Grafana.
+
+- name: Verify the sample app is scraped, alerting and on its dashboard
+  hosts: k8s_master
+  become: true
+  gather_facts: true
+  vars:
+    prom: "http://{{ node_ip }}:{{ prometheus_nodeport }}"
+    ns: "{{ sample_app_namespace }}"
+  tasks:
+    - name: "[1] Prometheus scrapes every app and Redis pod (ServiceMonitors work)"
+      ansible.builtin.uri:
+        url: "{{ prom }}/api/v1/query?query={{ ('up{namespace=\"' ~ ns ~ '\"}') | urlencode }}"
+        return_content: true
+      register: up_q
+      retries: 12
+      delay: 10
+      until: >-
+        up_q.json.data.result | length == (podinfo_replicas | int) + 1
+        and up_q.json.data.result | selectattr('value.1', 'equalto', '1') | list | length == (podinfo_replicas | int) + 1
+
+    - name: "[2] App metrics are arriving (load generator traffic)"
+      ansible.builtin.uri:
+        url: "{{ prom }}/api/v1/query?query={{ rps_query | urlencode }}"
+        return_content: true
+      vars:
+        rps_query: 'sum(rate(http_request_duration_seconds_count{namespace="{{ ns }}", path!~"metrics|healthz|readyz"}[2m]))'
+      register: rps_q
+      retries: 12
+      delay: 10
+      until: rps_q.json.data.result | length > 0 and rps_q.json.data.result[0].value[1] | float > 0
+
+    - name: "[3] Database metrics are arriving (redis_up = 1)"
+      ansible.builtin.uri:
+        url: "{{ prom }}/api/v1/query?query={{ ('redis_up{namespace=\"' ~ ns ~ '\"}') | urlencode }}"
+        return_content: true
+      register: redis_q
+      retries: 6
+      delay: 10
+      until: redis_q.json.data.result | length > 0 and redis_q.json.data.result[0].value[1] == '1'
+
+    - name: "[4] The app alert rules are loaded in Prometheus"
+      ansible.builtin.uri:
+        url: "{{ prom }}/api/v1/rules?type=alert"
+        return_content: true
+      register: rules_q
+      retries: 6
+      delay: 10
+      until: >-
+        rules_q.json.data.groups | selectattr('name', 'equalto', 'sample-app') | list | length == 1
+
+    - name: "[5] The dashboard is loaded in Grafana (needs grafana_admin_password)"
+      ansible.builtin.uri:
+        url: "http://{{ node_ip }}:{{ grafana_nodeport }}/api/dashboards/uid/savwipl-poc-sample-app"
+        user: "{{ grafana_admin_user }}"
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+      register: dash_q
+      retries: 6
+      delay: 10
+      until: dash_q.status == 200
+      when: grafana_admin_password | length > 0
+      no_log: "{{ hide_secrets | bool }}"
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          - "PASS [1] {{ up_q.json.data.result | length }} targets UP in {{ ns }} (podinfo x{{ podinfo_replicas }} + redis)"
+          - "PASS [2] app traffic {{ '%.1f' | format(rps_q.json.data.result[0].value[1] | float) }} req/s"
+          - "PASS [3] Redis UP"
+          - "PASS [4] alert rules loaded: {{ (rules_q.json.data.groups | selectattr('name', 'equalto', 'sample-app')
+              | first).rules | map(attribute='name') | join(', ') }}"
+          - "{{ 'PASS [5] dashboard in Grafana folder ' ~ dash_q.json.meta.folderTitle if dash_q is not skipped
+              else 'SKIP [5] pass -e grafana_admin_password=... to check Grafana' }}"

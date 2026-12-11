@@ -1,0 +1,90 @@
+---
+# Check the monitoring stack after 03-monitoring.yml.
+#   ansible-playbook verify-monitoring.yml
+
+- name: Verify Prometheus, Grafana and Alertmanager
+  hosts: k8s_master
+  become: true
+  gather_facts: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  vars:
+    expected_jobs:
+      - apiserver
+      - kubelet
+      - kube-etcd
+      - kube-scheduler
+      - kube-controller-manager
+      - kube-proxy
+      - coredns
+      - kube-state-metrics
+      - node-exporter
+      - calico-felix-metrics
+      - "{{ kps_release }}-grafana"
+      - "{{ kps_release }}-kube-prometheus-stack-prometheus"
+      - "{{ kps_release }}-kube-prometheus-stack-alertmanager"
+      - "{{ kps_release }}-kube-prometheus-stack-operator"
+  tasks:
+    - name: All monitoring PVCs are Bound
+      ansible.builtin.command: >-
+        kubectl -n {{ monitoring_namespace }} get pvc --no-headers
+        -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
+      register: pvcs
+      changed_when: false
+      failed_when: pvcs.stdout_lines | length == 0 or pvcs.stdout_lines | reject('search', 'Bound$') | list | length > 0
+
+    - name: Prometheus, Alertmanager and Grafana answer their health checks
+      ansible.builtin.uri:
+        url: "{{ item }}"
+        status_code: 200
+      loop:
+        - "http://{{ node_ip }}:{{ prometheus_nodeport }}/-/ready"
+        - "http://{{ node_ip }}:{{ alertmanager_nodeport }}/-/ready"
+        - "http://{{ node_ip }}:{{ grafana_nodeport }}/api/health"
+      register: health
+      retries: 6
+      delay: 10
+      until: health.status == 200
+
+    # Every component that must be monitored. A job that has not appeared yet is
+    # a failure too (an earlier version only checked "nothing DOWN", so a missing
+    # job passed silently). New targets take ~1 min to be discovered: retry.
+    - name: Wait until every expected job is scraped and nothing is DOWN
+      ansible.builtin.uri:
+        url: "http://{{ node_ip }}:{{ prometheus_nodeport }}/api/v1/targets?state=active"
+        return_content: true
+      register: targets
+      vars:
+        active: "{{ targets.json.data.activeTargets | default([]) }}"
+        up_jobs: "{{ active | selectattr('health', 'equalto', 'up') | map(attribute='labels.job') | unique | list }}"
+      retries: 18
+      delay: 10
+      until: >-
+        targets.json is defined
+        and (expected_jobs | difference(up_jobs) | length == 0)
+        and (active | rejectattr('health', 'equalto', 'up') | list | length == 0)
+      failed_when: false
+
+    - name: Summarise targets per job
+      ansible.builtin.set_fact:
+        up_jobs: "{{ active | selectattr('health', 'equalto', 'up') | map(attribute='labels.job') | list }}"
+        missing_jobs: "{{ expected_jobs | difference(active | selectattr('health', 'equalto', 'up') | map(attribute='labels.job') | unique | list) }}"
+        down: "{{ active | rejectattr('health', 'equalto', 'up')
+                   | map(attribute='scrapeUrl') | list }}"
+      vars:
+        active: "{{ targets.json.data.activeTargets }}"
+
+    - name: Targets
+      ansible.builtin.debug:
+        msg:
+          - "UP      : {{ up_jobs | length }} targets in jobs {{ up_jobs | unique | sort | join(', ') }}"
+          - "DOWN    : {{ down | length }} {{ down }}"
+          - "MISSING : {{ missing_jobs | length }} {{ missing_jobs }}"
+
+    - name: Every expected component is scraped and every target is UP
+      ansible.builtin.assert:
+        that:
+          - down | length == 0
+          - missing_jobs | length == 0
+        fail_msg: "DOWN: {{ down }}  MISSING jobs: {{ missing_jobs }}"
+        success_msg: "All {{ expected_jobs | length }} expected jobs present, {{ up_jobs | length }} targets UP, 0 DOWN"

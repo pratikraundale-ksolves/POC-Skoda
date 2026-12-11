@@ -1,0 +1,18 @@
+# Existing AWS POC cluster (3 nodes, K8s 1.29, kube-prometheus-stack release
+# "monitoring" already installed). Only the master is managed from here: every
+# step after 03 runs kubectl on the master, so the workers need no SSH.
+#   cp inventory/ec2-poc.ini.example inventory/ec2-poc.ini   (then edit it)
+#   ansible-playbook -i inventory/ec2-poc.ini 05-fullstack-app.yml
+
+[k8s_master]
+master ansible_host=<MASTER_PUBLIC_DNS_OR_IP> public_host=<MASTER_PUBLIC_DNS_OR_IP>
+
+[k8s_workers]
+
+[k8s_cluster:children]
+k8s_master
+k8s_workers
+
+[k8s_cluster:vars]
+ansible_user=ubuntu
+ansible_ssh_private_key_file=~/.ssh/<your-key>.pem

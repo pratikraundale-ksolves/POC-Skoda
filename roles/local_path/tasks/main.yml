@@ -1,0 +1,41 @@
+---
+# Rancher local-path-provisioner: when a PVC is created, it makes a directory
+# under local_path_dir on the node where the pod runs and binds a PV to it.
+# Simple and dependency-free, right for a POC. Data is NOT replicated: if a
+# node's disk dies, volumes on it are lost (see README "Storage" section).
+
+- name: Install / update local-path-provisioner
+  ansible.builtin.command: >-
+    kubectl apply -f
+    https://raw.githubusercontent.com/rancher/local-path-provisioner/{{ local_path_version }}/deploy/local-path-storage.yaml
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: lp_apply
+  changed_when: "' created' in lp_apply.stdout or ' configured' in lp_apply.stdout"
+
+- name: Make local-path the default StorageClass
+  ansible.builtin.command: >-
+    kubectl patch storageclass {{ storage_class }}
+    -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: sc_patch
+  changed_when: "'no change' not in sc_patch.stdout"
+
+- name: Wait for the provisioner to be running
+  ansible.builtin.command: >-
+    kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=300s
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+
+- name: Show StorageClasses
+  ansible.builtin.command: kubectl get storageclass
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: sc_out
+  changed_when: false
+
+- name: StorageClasses
+  ansible.builtin.debug:
+    var: sc_out.stdout_lines

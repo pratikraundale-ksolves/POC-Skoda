@@ -1,0 +1,23 @@
+---
+# FullStack-Application (restaurant reservations): React frontend, Node/Express
+# backend, MongoDB. Code is cloned at a pinned commit; our POC changes
+# (metrics, health check, bug fixes) are layered on top at deploy time.
+fullstack_namespace: fullstack-app
+fullstack_repo: https://github.com/pratikraundale12/FullStack-Application.git
+fullstack_commit: 3cc093e
+
+fullstack_backend_replicas: 2
+fullstack_frontend_nodeport: 30400      # http://<node-ip>:30400 = the website
+fullstack_backend_nodeport: 30401       # http://<node-ip>:30401/metrics = raw metrics
+
+node_image: docker.io/library/node:22.24.0-alpine
+git_image: docker.io/alpine/git:2.56.1
+nginx_image: docker.io/library/nginx:1.30.9-alpine
+mongo_image: docker.io/library/mongo:7.0.50          # mongoose 8.0 supports MongoDB <= 7.0
+mongo_exporter_image: docker.io/percona/mongodb_exporter:0.55.0
+mongo_storage_size: 2Gi
+prom_client_version: 15.1.3
+
+# The existing cluster's Prometheus only loads PrometheusRules with this label.
+prometheus_rule_labels:
+  release: monitoring

@@ -1,0 +1,10 @@
+---
+# Step 3: Prometheus + Alertmanager + Grafana via the kube-prometheus-stack
+# Helm chart, with all data on PersistentVolumes from step 2.
+#   ansible-playbook 03-monitoring.yml -e grafana_admin_password='...'
+
+- name: Install the monitoring stack with Helm
+  hosts: k8s_master
+  become: true
+  roles:
+    - monitoring

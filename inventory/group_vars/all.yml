@@ -1,0 +1,66 @@
+---
+# All the knobs for the POC live in this one file.
+
+# ---------------------------------------------------------------- Kubernetes
+k8s_version: "v1.35"                 # pkgs.k8s.io minor-version channel
+pod_network_cidr: "192.168.0.0/16"   # must NOT overlap the VM/plant network
+service_cidr: "10.96.0.0/12"         # must NOT overlap the VM/plant network
+calico_version: "v3.32.1"            # supports Kubernetes 1.34 - 1.36
+untaint_master: false                # true = also run normal pods on the master
+set_hostname: true                   # rename each VM to its inventory name
+
+# IP each node registers with Kubernetes. Override per host in hosts.ini
+# (node_ip=...) when a VM has more than one NIC.
+node_ip: "{{ ansible_default_ipv4.address }}"
+
+# Hide the kubeadm join token / Grafana password in Ansible output.
+# Set to false temporarily if you need to debug a failing join.
+hide_secrets: true
+
+# --------------------------------------------------------- Pre-flight checks
+preflight_min_vcpus: 2
+preflight_min_mem_mb_master: 3500    # ~4 GB VM
+preflight_min_mem_mb_worker: 7000    # ~8 GB VM (Prometheus lives on a worker)
+
+# ------------------------------------------------------------------- Storage
+local_path_version: "v0.0.38"
+local_path_dir: /opt/local-path-provisioner   # provisioner's default path
+storage_class: local-path
+storage_data_disk: ""                # e.g. /dev/sdb (usually set per host)
+storage_fs_type: ext4
+
+# --------------------------------------------------- Helm + monitoring stack
+helm_version: "v3.22.2"
+kps_chart_version: "94.7.1"          # kube-prometheus-stack chart
+kps_release: kps
+monitoring_namespace: monitoring
+
+prometheus_retention: 15d
+prometheus_retention_size: 18GB      # keep below prometheus_storage_size
+prometheus_storage_size: 20Gi
+alertmanager_storage_size: 2Gi
+grafana_storage_size: 5Gi
+
+prometheus_nodeport: 30090
+alertmanager_nodeport: 30903
+grafana_nodeport: 32000
+
+grafana_admin_user: admin
+# Do NOT write the password here. Pass it at run time:
+#   ansible-playbook 03-monitoring.yml -e grafana_admin_password='...'
+# or put it in an ansible-vault encrypted file (see README).
+grafana_admin_password: ""
+
+# ------------------------------------------------ Sample application (step 4)
+# podinfo: open-source demo web/API app that exposes Prometheus metrics on
+# /metrics and has fault-injection endpoints (/status/500, /delay/N, ...).
+# Redis is its cache backend = the "database" in the proposal.
+sample_app_namespace: sample-app
+podinfo_image: ghcr.io/stefanprodan/podinfo:7.0.0
+podinfo_replicas: 2
+podinfo_nodeport: 30898
+redis_image: docker.io/redis:8.12.1
+redis_exporter_image: docker.io/oliver006/redis_exporter:v1.99.0
+redis_storage_size: 1Gi
+loadgen_image: docker.io/curlimages/curl:8.24.0
+grafana_folder: "SAVWIPL POC"         # Grafana folder for our own dashboards

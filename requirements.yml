@@ -1,0 +1,6 @@
+---
+# ansible-galaxy collection install -r requirements.yml
+collections:
+  - name: community.general   # modprobe, filesystem
+  - name: ansible.posix       # sysctl, mount
+  - name: ansible.utils       # ipaddr (pre-flight CIDR check)

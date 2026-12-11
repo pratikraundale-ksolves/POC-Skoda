@@ -1,0 +1,149 @@
+---
+# Smoke-test the cluster (after 01) and storage (after 02).
+#   ansible-playbook verify-cluster.yml
+# Creates a throwaway namespace `poc-verify` and deletes it at the end.
+
+- name: Verify Kubernetes, networking and storage
+  hosts: k8s_master
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  vars:
+    ns: poc-verify
+    first_worker: "{{ groups['k8s_workers'] | first }}"
+    last_worker: "{{ groups['k8s_workers'] | last }}"
+  tasks:
+    - name: "[1] All nodes in the inventory are Ready"
+      ansible.builtin.command: >-
+        kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
+      register: ready
+      changed_when: false
+      failed_when: >-
+        ready.stdout_lines | select('search', '=True$') | list | length
+        != groups['k8s_cluster'] | length
+
+    - name: "[2] All system pods are Running"
+      ansible.builtin.command: >-
+        kubectl get pods -A --no-headers
+        --field-selector=status.phase!=Running,status.phase!=Succeeded
+      register: bad_pods
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: bad_pods.stdout | trim | length == 0
+
+    - name: Fresh test namespace
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        kubectl delete namespace {{ ns }} --ignore-not-found --wait=true &&
+        kubectl create namespace {{ ns }}
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: "[3] DNS: a pod can resolve the Kubernetes service"
+      ansible.builtin.command: >-
+        kubectl -n {{ ns }} run dns-test --image=busybox:1.36 --restart=Never --rm -i --quiet
+        -- nslookup kubernetes.default.svc.cluster.local
+      register: dns
+      changed_when: false
+      retries: 3
+      delay: 10
+      until: dns.rc == 0
+
+    - name: "[4] Pod network across nodes: start a web server on {{ first_worker }}"
+      ansible.builtin.command: kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: Pod
+          metadata: {name: net-server, namespace: {{ ns }}}
+          spec:
+            nodeName: {{ first_worker }}
+            containers:
+              - name: web
+                image: nginx:1.27-alpine
+                ports: [{containerPort: 80}]
+      changed_when: true
+
+    - name: Wait for the web server
+      ansible.builtin.command: kubectl -n {{ ns }} wait --for=condition=Ready pod/net-server --timeout=180s
+      changed_when: false
+
+    - name: Get the web server's pod IP
+      ansible.builtin.command: kubectl -n {{ ns }} get pod net-server -o jsonpath='{.status.podIP}'
+      register: server_ip
+      changed_when: false
+
+    - name: "[4] ...and reach it from a pod on {{ last_worker }}"
+      ansible.builtin.command: >-
+        kubectl -n {{ ns }} run net-client --image=busybox:1.36 --restart=Never --rm -i --quiet
+        --overrides='{"spec":{"nodeName":"{{ last_worker }}"}}'
+        -- wget -q -T 5 -O- http://{{ server_ip.stdout }}
+      register: net
+      changed_when: false
+      failed_when: net.rc != 0 or 'nginx' not in net.stdout
+
+    - name: Is the storage layer installed?
+      ansible.builtin.command: kubectl get storageclass local-path
+      register: sc
+      changed_when: false
+      failed_when: false
+
+    - name: "[5] Storage: data written by one pod survives into the next"
+      when: sc.rc == 0
+      block:
+        - name: Create a PVC and a pod that writes to it
+          ansible.builtin.command: kubectl apply -f -
+          args:
+            stdin: |
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              metadata: {name: test-pvc, namespace: {{ ns }}}
+              spec:
+                accessModes: [ReadWriteOnce]
+                resources: {requests: {storage: 100Mi}}
+              ---
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: writer, namespace: {{ ns }}}
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: w
+                    image: busybox:1.36
+                    command: [sh, -c, "echo persisted-ok > /data/check"]
+                    volumeMounts: [{name: v, mountPath: /data}]
+                volumes: [{name: v, persistentVolumeClaim: {claimName: test-pvc}}]
+          changed_when: true
+
+        - name: Wait for the writer to finish
+          ansible.builtin.command: >-
+            kubectl -n {{ ns }} wait --for=jsonpath='{.status.phase}'=Succeeded pod/writer --timeout=180s
+          changed_when: false
+
+        - name: Delete the writer, then read the file from a brand-new pod
+          ansible.builtin.shell: >-
+            set -o pipefail &&
+            kubectl -n {{ ns }} delete pod writer --wait=true &&
+            kubectl -n {{ ns }} run reader --image=busybox:1.36 --restart=Never --rm -i --quiet
+            --overrides='{"spec":{"volumes":[{"name":"v","persistentVolumeClaim":{"claimName":"test-pvc"}}],"containers":[{"name":"reader","image":"busybox:1.36","command":["cat","/data/check"],"volumeMounts":[{"name":"v","mountPath":"/data"}]}]}}'
+          args:
+            executable: /bin/bash
+          register: reader
+          changed_when: false
+          failed_when: "'persisted-ok' not in reader.stdout"
+
+    - name: Clean up the test namespace
+      ansible.builtin.command: kubectl delete namespace {{ ns }} --wait=false
+      changed_when: true
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          - "PASS [1] nodes Ready: {{ ready.stdout_lines | join(', ') }}"
+          - "PASS [2] all pods Running"
+          - "PASS [3] cluster DNS works"
+          - "PASS [4] pod on {{ last_worker }} reached pod on {{ first_worker }} ({{ server_ip.stdout }})"
+          - "{{ 'PASS [5] PVC data persisted across pods' if sc.rc == 0 else 'SKIP [5] storage not installed yet (run 02-storage.yml)' }}"

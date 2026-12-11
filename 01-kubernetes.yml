@@ -1,0 +1,58 @@
+---
+# Step 1: build the Kubernetes cluster (1 master + N workers) with Calico.
+#   ansible-playbook 01-kubernetes.yml
+#
+# Plays run top to bottom, so the master is fully initialised and the join
+# command exists before any worker tries to join.
+
+- name: Pre-flight checks on every node
+  hosts: k8s_cluster
+  become: true
+  gather_facts: true
+  roles:
+    - preflight
+
+- name: Prepare every node (OS settings, containerd, kubeadm/kubelet/kubectl)
+  hosts: k8s_cluster
+  become: true
+  roles:
+    - common
+    - kubernetes
+
+- name: Initialise the control plane and install Calico
+  hosts: k8s_master
+  become: true
+  roles:
+    - master
+
+- name: Join the workers to the cluster
+  hosts: k8s_workers
+  become: true
+  roles:
+    - worker
+
+- name: Wait for every node to become Ready
+  hosts: k8s_master
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Label workers so `kubectl get nodes` shows the role
+      ansible.builtin.command: >-
+        kubectl label node {{ item }} node-role.kubernetes.io/worker= --overwrite
+      loop: "{{ groups['k8s_workers'] }}"
+      register: label_out
+      changed_when: "'not labeled' not in label_out.stdout"
+
+    - name: Wait until all nodes report Ready (Calico must be up for this)
+      ansible.builtin.command: kubectl wait --for=condition=Ready node --all --timeout=600s
+      changed_when: false
+
+    - name: Show the cluster
+      ansible.builtin.command: kubectl get nodes -o wide
+      register: nodes_out
+      changed_when: false
+
+    - name: Cluster nodes
+      ansible.builtin.debug:
+        var: nodes_out.stdout_lines

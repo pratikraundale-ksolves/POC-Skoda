@@ -1,0 +1,70 @@
+---
+# FullStack-Application (React + Node/Express + MongoDB) with app metrics,
+# ServiceMonitors, alert rules and an application dashboard.
+
+- name: The monitoring stack is installed (ServiceMonitor type exists)
+  ansible.builtin.command: kubectl get crd servicemonitors.monitoring.coreos.com
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+
+# A hash of our overlay files goes into the backend pod template, so changing
+# any of them restarts the backend with the new code.
+- name: Fingerprint the backend overlay files
+  ansible.builtin.set_fact:
+    overlay_checksum: >-
+      {{ lookup('ansible.builtin.file',
+                overlay ~ '/app.js', overlay ~ '/metrics.js', overlay ~ '/database/dbConnection.js',
+                overlay ~ '/controller/reservation.js', overlay ~ '/middlewares/error.js')
+         | hash('sha256') }}
+  vars:
+    overlay: "{{ role_path }}/files/backend-overlay"
+
+- name: Deploy frontend, backend, MongoDB, load generator, ServiceMonitors and alert rules
+  ansible.builtin.command: kubectl apply -f -
+  args:
+    stdin: "{{ lookup('ansible.builtin.template', 'fullstack-app.yaml.j2') }}"
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: app_apply
+  changed_when: "' created' in app_apply.stdout or ' configured' in app_apply.stdout"
+
+- name: Restart the load generator if its script changed
+  ansible.builtin.command: kubectl -n {{ fullstack_namespace }} rollout restart deployment/loadgen
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: "'configmap/loadgen-script configured' in app_apply.stdout"
+  changed_when: true
+
+- name: Install / update the application dashboard in Grafana
+  ansible.builtin.command: kubectl apply -f -
+  args:
+    stdin: "{{ lookup('ansible.builtin.template', 'dashboard-configmap.yaml.j2') }}"
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: dash_apply
+  changed_when: "' created' in dash_apply.stdout or ' configured' in dash_apply.stdout"
+
+# The first start clones the repo and runs npm install / vite build in init
+# containers, so allow several minutes.
+- name: Wait for MongoDB, backend, frontend and load generator
+  ansible.builtin.command: >-
+    kubectl -n {{ fullstack_namespace }} rollout status deployment/{{ item }} --timeout=900s
+  loop: [mongodb, backend, frontend, loadgen]
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+
+- name: Show the app
+  ansible.builtin.command: kubectl -n {{ fullstack_namespace }} get pods,svc,pvc,servicemonitor,prometheusrule -o wide
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: app_out
+  changed_when: false
+
+- name: App status
+  ansible.builtin.debug:
+    msg: "{{ app_out.stdout_lines + ['',
+      'Website:      http://' ~ (public_host | default(node_ip)) ~ ':' ~ fullstack_frontend_nodeport,
+      'Raw metrics:  http://' ~ (public_host | default(node_ip)) ~ ':' ~ fullstack_backend_nodeport ~ '/metrics',
+      'Dashboard:    Grafana -> Dashboards -> Reservation App: Application Health'] }}"

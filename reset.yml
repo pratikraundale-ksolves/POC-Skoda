@@ -1,0 +1,45 @@
+---
+# DESTRUCTIVE: wipe Kubernetes from every node so you can rebuild from zero
+# and prove the playbooks work on fresh machines.
+#   ansible-playbook reset.yml -e confirm_reset=yes
+#
+# Keeps: installed packages, containerd, the mounted data disk.
+# Removes: the cluster, its certificates, CNI config, iptables rules.
+# Add -e wipe_volumes=yes to also delete all PersistentVolume data.
+
+- name: Reset Kubernetes on all nodes
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Safety catch
+      ansible.builtin.assert:
+        that: confirm_reset | default('no') == 'yes'
+        fail_msg: "This destroys the cluster. Re-run with -e confirm_reset=yes"
+      run_once: true  # noqa: run-once[task]  (linear strategy only; safety check runs once)
+
+    - name: Run kubeadm reset
+      ansible.builtin.command: kubeadm reset -f
+      changed_when: true
+      failed_when: false
+
+    - name: Remove leftover CNI / kubeconfig files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/cni/net.d
+        - /var/lib/calico
+        - /root/.kube
+        - /home/{{ ansible_user | default('ubuntu') }}/.kube
+        - /etc/k8s-poc
+
+    - name: Flush iptables rules left by kube-proxy and Calico
+      ansible.builtin.shell: |
+        iptables -F && iptables -t nat -F && iptables -t mangle -F && iptables -X
+      changed_when: true
+
+    - name: Delete PersistentVolume data (only with -e wipe_volumes=yes)
+      ansible.builtin.shell: find {{ local_path_dir }} -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+      when: wipe_volumes | default('no') == 'yes'
+      changed_when: true

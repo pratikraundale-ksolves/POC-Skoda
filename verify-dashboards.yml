@@ -1,0 +1,75 @@
+---
+# Check that every panel of our custom Grafana dashboards returns data.
+#   ansible-playbook verify-dashboards.yml
+#
+# Reads every PromQL query from the dashboard JSON files in the roles, runs it
+# against Prometheus and fails if a query that should always have data comes
+# back empty. Queries that are empty when everything is healthy (firing alerts,
+# crashing pods, restarts) are allowed to be empty.
+
+- name: Collect the queries of every custom dashboard
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    dashboards:
+      - file: roles/sample_app/files/sample-app-dashboard.json
+        namespace: "{{ sample_app_namespace }}"
+      - file: roles/fullstack_app/files/reservation-app-dashboard.json
+        namespace: fullstack-app
+      - file: roles/poc_overview_dashboard/files/poc-overview-dashboard.json
+        namespace: fullstack-app
+    # Empty is the healthy answer for these.
+    may_be_empty: 'ALERTS\{|kube_pod_container_status_waiting_reason|phase=~"Pending|increase\(kube_pod_container_status_restarts_total\[1h\]\)\)\) > 0'
+  tasks:
+    - name: Read each dashboard and list its queries
+      ansible.builtin.set_fact:
+        dash_queries: >-
+          {%- set out = [] -%}
+          {%- for d in dashboards -%}
+            {%- set dj = lookup('ansible.builtin.file', playbook_dir ~ '/' ~ d.file) | from_json -%}
+            {%- for p in dj.panels if p.targets is defined -%}
+              {%- for t in p.targets -%}
+                {%- set e = t.expr | replace('$__rate_interval', '2m') | replace('$namespace', d.namespace) -%}
+                {%- set _ = out.append({'dashboard': dj.title, 'title': p.title, 'expr': e,
+                                        'may_be_empty': (t.expr is search(may_be_empty))}) -%}
+              {%- endfor -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+
+- name: Run every dashboard query against Prometheus
+  hosts: k8s_master
+  gather_facts: true
+  vars:
+    queries: "{{ hostvars['localhost'].dash_queries }}"
+  tasks:
+    - name: Query Prometheus
+      ansible.builtin.uri:
+        url: "http://{{ node_ip }}:{{ prometheus_nodeport }}/api/v1/query?query={{ item.expr | urlencode }}"
+        return_content: true
+      loop: "{{ queries }}"
+      loop_control:
+        label: "{{ item.dashboard }} / {{ item.title }}"
+      register: results
+
+    - name: Sort the answers
+      ansible.builtin.set_fact:
+        empty_bad: "{{ results.results | rejectattr('item.may_be_empty') | selectattr('json.data.result', 'equalto', [])
+                       | map(attribute='item') | list }}"
+        empty_ok: "{{ results.results | selectattr('item.may_be_empty') | selectattr('json.data.result', 'equalto', []) | list | length }}"
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          - "Queries run          : {{ queries | length }}"
+          - "With data            : {{ queries | length - (empty_bad | length) - (empty_ok | int) }}"
+          - "Empty (healthy, OK)  : {{ empty_ok }}"
+          - "Empty (PROBLEM)      : {{ empty_bad | length }}"
+          - "{{ empty_bad | map(attribute='dashboard') | zip(empty_bad | map(attribute='title')) | map('join', ' / ') | list }}"
+
+    - name: Every panel that should have data has data
+      ansible.builtin.assert:
+        that: empty_bad | length == 0
+        fail_msg: "Panels with no data: {{ empty_bad | map(attribute='title') | list }}"
+        success_msg: "All {{ queries | length }} dashboard queries OK"

@@ -1,0 +1,159 @@
+---
+# Helm + kube-prometheus-stack (Prometheus, Alertmanager, Grafana,
+# node-exporter, kube-state-metrics) on PersistentVolumes.
+
+- name: A Grafana admin password was provided
+  ansible.builtin.assert:
+    that:
+      - grafana_admin_password | length >= 8
+    fail_msg: >-
+      Set grafana_admin_password (8+ characters), e.g.
+      ansible-playbook 03-monitoring.yml -e grafana_admin_password='...'
+      or via an ansible-vault file (see README).
+    quiet: true
+
+- name: The storage layer from 02-storage.yml is in place
+  ansible.builtin.command: kubectl get storageclass {{ storage_class }}
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+  register: sc_check
+  failed_when: sc_check.rc != 0
+  # A clearer message than Helm timing out on Pending PVCs later.
+
+# ------------------------------------------------------------------- Helm
+- name: Current Helm version
+  ansible.builtin.command: helm version --short
+  register: helm_current
+  changed_when: false
+  failed_when: false
+
+- name: Install Helm {{ helm_version }}
+  when: helm_current.rc != 0 or not helm_current.stdout.startswith(helm_version ~ '+')
+  vars:
+    helm_arch: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+  block:
+    - name: Download Helm
+      ansible.builtin.get_url:
+        url: https://get.helm.sh/helm-{{ helm_version }}-linux-{{ helm_arch }}.tar.gz
+        dest: /tmp/helm-{{ helm_version }}.tar.gz
+        mode: "0644"
+
+    - name: Unpack Helm
+      ansible.builtin.unarchive:
+        src: /tmp/helm-{{ helm_version }}.tar.gz
+        dest: /tmp
+        remote_src: true
+
+    - name: Put the helm binary on the PATH
+      ansible.builtin.copy:
+        src: /tmp/linux-{{ helm_arch }}/helm
+        dest: /usr/local/bin/helm
+        mode: "0755"
+        remote_src: true
+
+# -------------------------------------------------------- namespace + secret
+- name: Create the monitoring namespace
+  ansible.builtin.shell: >-
+    set -o pipefail &&
+    kubectl create namespace {{ monitoring_namespace }} --dry-run=client -o yaml | kubectl apply -f -
+  args:
+    executable: /bin/bash
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: ns_out
+  changed_when: "' created' in ns_out.stdout"
+
+# Sent on stdin so the password never shows up in `ps` or in a file on disk.
+- name: Create / update the Grafana admin secret
+  ansible.builtin.command: kubectl apply -f -
+  args:
+    stdin: |
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: grafana-admin
+        namespace: {{ monitoring_namespace }}
+      type: Opaque
+      # data (base64), not stringData: kubectl apply reports stringData as
+      # "configured" on every run, which restarted Grafana each time.
+      data:
+        admin-user: {{ grafana_admin_user | b64encode }}
+        admin-password: {{ grafana_admin_password | b64encode }}
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: secret_out
+  changed_when: "' created' in secret_out.stdout or ' configured' in secret_out.stdout"
+  no_log: "{{ hide_secrets | bool }}"
+
+# ------------------------------------------------------------- the chart
+- name: Folder for rendered config
+  ansible.builtin.file:
+    path: /etc/k8s-poc
+    state: directory
+    mode: "0700"
+
+- name: Render chart values
+  ansible.builtin.template:
+    src: kps-values.yaml.j2
+    dest: /etc/k8s-poc/kps-values.yaml
+    mode: "0600"
+  register: kps_values
+
+- name: What is installed now?
+  ansible.builtin.command: helm list -n {{ monitoring_namespace }} -o json --filter '^{{ kps_release }}$'
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: helm_list
+  changed_when: false
+
+# Only run helm when something actually differs, so re-runs are quiet.
+- name: Install / upgrade kube-prometheus-stack (waits up to 15 min), chart {{ kps_chart_version }}
+  vars:
+    current: "{{ (helm_list.stdout | from_json) | first | default({}) }}"
+  when: >-
+    kps_values is changed
+    or current.get('chart') != 'kube-prometheus-stack-' ~ kps_chart_version
+    or current.get('status') != 'deployed'
+  ansible.builtin.command: >-
+    helm upgrade --install {{ kps_release }} kube-prometheus-stack
+    --repo https://prometheus-community.github.io/helm-charts
+    --version {{ kps_chart_version }}
+    --namespace {{ monitoring_namespace }}
+    --values /etc/k8s-poc/kps-values.yaml
+    --wait --timeout 15m
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: true
+
+# Grafana reads the admin secret only at startup; restart it if the password changed.
+- name: Restart Grafana to pick up a changed admin password
+  ansible.builtin.command: >-
+    kubectl -n {{ monitoring_namespace }} rollout restart deployment/{{ kps_release }}-grafana
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: secret_out is changed and ' configured' in secret_out.stdout
+  changed_when: true
+
+- name: Scrape Calico network metrics
+  ansible.builtin.command: kubectl apply -f -
+  args:
+    stdin: "{{ lookup('ansible.builtin.template', 'calico-metrics.yaml.j2') }}"
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: calico_sm
+  changed_when: "' created' in calico_sm.stdout or ' configured' in calico_sm.stdout"
+
+- name: Show the monitoring pods and volumes
+  ansible.builtin.command: kubectl -n {{ monitoring_namespace }} get pods,pvc
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: mon_out
+  changed_when: false
+
+- name: Monitoring status
+  ansible.builtin.debug:
+    msg: "{{ mon_out.stdout_lines + ['', 'Open from your laptop (any node IP works):',
+      '  Grafana      http://' ~ (public_host | default(node_ip)) ~ ':' ~ grafana_nodeport ~ '   (user: ' ~ grafana_admin_user ~ ')',
+      '  Prometheus   http://' ~ (public_host | default(node_ip)) ~ ':' ~ prometheus_nodeport,
+      '  Alertmanager http://' ~ (public_host | default(node_ip)) ~ ':' ~ alertmanager_nodeport] }}"

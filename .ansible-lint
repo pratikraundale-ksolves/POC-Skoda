@@ -1,0 +1,11 @@
+---
+# ansible-lint configuration.
+# Run: ansible-lint   (needs the collections from requirements.yml)
+profile: production
+skip_list:
+  # Role variables keep short, readable names (kps_*, sample_app_*, ...) shared
+  # through inventory/group_vars/all.yml instead of <role>_ prefixes.
+  - var-naming[no-role-prefix]
+exclude_paths:
+  - .git/
+  - tools/

@@ -1,0 +1,28 @@
+# Copy to hosts.ini and fill in your VMs:
+#   cp inventory/hosts.ini.example inventory/hosts.ini
+#
+# The host names on the left (master, worker1, worker2) become the Linux
+# hostnames AND the Kubernetes node names. Keep them lowercase, letters/digits/-.
+#
+# Optional per-host variables:
+#   node_ip=10.0.0.11          IP Kubernetes should use for this node. Only needed
+#                              when the VM has more than one network card; by
+#                              default the IP of the default-route NIC is used.
+#   storage_data_disk=/dev/sdb An EMPTY spare disk for persistent volumes. It is
+#                              formatted ext4 and mounted at local_path_dir.
+#                              Leave unset to keep volumes on the root disk.
+
+[k8s_master]
+master  ansible_host=10.0.0.10
+
+[k8s_workers]
+worker1 ansible_host=10.0.0.11  storage_data_disk=/dev/sdb
+worker2 ansible_host=10.0.0.12  storage_data_disk=/dev/sdb
+
+[k8s_cluster:children]
+k8s_master
+k8s_workers
+
+[k8s_cluster:vars]
+ansible_user=ubuntu
+ansible_ssh_private_key_file=~/.ssh/id_ed25519

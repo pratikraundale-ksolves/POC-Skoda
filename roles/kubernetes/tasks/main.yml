@@ -1,0 +1,52 @@
+---
+# kubeadm / kubelet / kubectl from the official pkgs.k8s.io repository.
+
+- name: Download Kubernetes repo signing key
+  ansible.builtin.shell: >-
+    set -o pipefail &&
+    curl -fsSL https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key
+    | gpg --dearmor -o /etc/apt/keyrings/kubernetes-{{ k8s_version }}.gpg
+  args:
+    executable: /bin/bash
+    creates: /etc/apt/keyrings/kubernetes-{{ k8s_version }}.gpg
+
+- name: Add Kubernetes apt repository
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [signed-by=/etc/apt/keyrings/kubernetes-{{ k8s_version }}.gpg]
+      https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /
+    filename: kubernetes
+    state: present
+
+- name: Install kubelet, kubeadm, kubectl
+  ansible.builtin.apt:
+    name: [kubelet, kubeadm, kubectl]
+    state: present
+    update_cache: true
+
+- name: Hold the packages so `apt upgrade` never bumps Kubernetes by accident
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop: [kubelet, kubeadm, kubectl]
+
+# Pin the IP the kubelet registers with. Matters on VMs with more than one NIC.
+- name: Tell kubelet which IP this node uses
+  ansible.builtin.copy:
+    dest: /etc/default/kubelet
+    mode: "0644"
+    content: |
+      KUBELET_EXTRA_ARGS=--node-ip={{ node_ip }}
+  register: kubelet_args
+
+- name: Restart kubelet if its arguments changed on an already-joined node
+  ansible.builtin.service:
+    name: kubelet
+    state: restarted
+  when: kubelet_args is changed  # noqa: no-handler  (must restart before kubeadm join runs, not at play end)
+
+# kubelet restarts in a loop until kubeadm init/join gives it a config. That is normal.
+- name: Enable kubelet
+  ansible.builtin.service:
+    name: kubelet
+    enabled: true

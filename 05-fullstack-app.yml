@@ -1,0 +1,18 @@
+---
+# Step 5: monitor a real Node.js application (FullStack-Application).
+#   ansible-playbook 05-fullstack-app.yml
+#
+# Installs local-path storage if missing (MongoDB needs a volume), then the
+# app with /metrics, its ServiceMonitors, alert rules and dashboard.
+
+- name: Storage for MongoDB (local-path, default StorageClass)
+  hosts: k8s_master
+  become: true
+  roles:
+    - local_path
+
+- name: Deploy and monitor the reservation app
+  hosts: k8s_master
+  become: true
+  roles:
+    - fullstack_app

@@ -1,0 +1,65 @@
+---
+# Prepare the directory where local-path-provisioner creates volumes.
+# With storage_data_disk set, a spare disk is formatted and mounted there;
+# otherwise volumes simply live on the root disk.
+
+- name: Skip the master when it does not run pods (untaint_master is false)
+  ansible.builtin.meta: end_host
+  when:
+    - inventory_hostname in groups['k8s_master']
+    - not untaint_master | bool
+
+- name: Data disk setup
+  when: storage_data_disk | length > 0
+  block:
+    - name: Inspect {{ storage_data_disk }}
+      ansible.builtin.command: lsblk --json -o NAME,TYPE,FSTYPE,MOUNTPOINT {{ storage_data_disk }}
+      register: lsblk_out
+      changed_when: false
+
+    # Safety net: never format a disk that has partitions, another filesystem,
+    # or is mounted somewhere else (e.g. the OS disk typed by mistake).
+    - name: Refuse to touch a disk that is not empty or already ours
+      vars:
+        disk: "{{ (lsblk_out.stdout | from_json).blockdevices[0] }}"
+      ansible.builtin.assert:
+        that:
+          - disk.type == 'disk'
+          - disk.children is not defined
+          - disk.fstype in [none, storage_fs_type]
+          - disk.mountpoint in [none, local_path_dir]
+        fail_msg: >-
+          {{ storage_data_disk }} on {{ inventory_hostname }} is not an empty spare disk
+          (type={{ disk.type }}, fstype={{ disk.fstype }}, mountpoint={{ disk.mountpoint }},
+          partitions={{ disk.children is defined }}). Nothing was changed. Check storage_data_disk.
+
+    - name: Create a filesystem on the data disk (skipped if one already exists)
+      community.general.filesystem:
+        dev: "{{ storage_data_disk }}"
+        fstype: "{{ storage_fs_type }}"
+        force: false
+
+    - name: Read the filesystem UUID (stable across reboots, unlike /dev/sdX)
+      ansible.builtin.command: blkid -s UUID -o value {{ storage_data_disk }}
+      register: disk_uuid
+      changed_when: false
+
+    - name: Mount the data disk (and add it to /etc/fstab) at {{ local_path_dir }}
+      ansible.posix.mount:
+        path: "{{ local_path_dir }}"
+        src: "UUID={{ disk_uuid.stdout }}"
+        fstype: "{{ storage_fs_type }}"
+        opts: defaults,nofail
+        state: mounted
+
+- name: Volume directory exists
+  ansible.builtin.file:
+    path: "{{ local_path_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Where volumes will live on this node
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: PersistentVolumes in {{ local_path_dir }}
+      {{ 'on data disk ' ~ storage_data_disk if storage_data_disk | length > 0 else 'on the ROOT disk (no storage_data_disk set)' }}

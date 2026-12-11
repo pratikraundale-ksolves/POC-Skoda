@@ -1,0 +1,418 @@
+# FullStack-Application on Kubernetes with Prometheus monitoring.
+# Rendered by Ansible (roles/fullstack_app).
+#
+#  browser ─► frontend (nginx, React build) ─/api─► backend x{{ fullstack_backend_replicas }} (Node/Express) ─► MongoDB
+#                                                    │ /metrics                    │ exporter :9216
+#                                       ServiceMonitor backend        ServiceMonitor mongodb ─► Prometheus
+#  loadgen ─────────────────────────────────────────►┘
+#
+# No image registry is needed: init containers clone the repo at a pinned
+# commit, lay our POC changes (ConfigMap backend-overlay) over it, and install
+# dependencies. For production, build real images in CI instead.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ fullstack_namespace }}
+---
+# ============================================================== MongoDB
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongodb-data
+  namespace: {{ fullstack_namespace }}
+spec:
+  storageClassName: {{ storage_class }}
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ mongo_storage_size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: mongodb, app.kubernetes.io/part-of: fullstack-app}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: mongodb}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: mongodb, app.kubernetes.io/part-of: fullstack-app}
+    spec:
+      containers:
+        - name: mongodb
+          image: {{ mongo_image }}
+          args: ["--wiredTigerCacheSizeGB", "0.25"]
+          ports: [{name: mongodb, containerPort: 27017}]
+          readinessProbe:
+            exec: {command: [mongosh, --quiet, --eval, "db.adminCommand('ping').ok"]}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 768Mi}
+          volumeMounts: [{name: data, mountPath: /data/db}]
+        # Sidecar: MongoDB server metrics on :9216/metrics
+        - name: mongodb-exporter
+          image: {{ mongo_exporter_image }}
+          args:
+            - --mongodb.uri=mongodb://localhost:27017
+            - --mongodb.global-conn-pool          # connect once, reuse across scrapes
+            - --compatible-mode
+            - --collector.diagnosticdata
+          ports: [{name: metrics, containerPort: 9216}]
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: mongodb-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: mongodb}
+spec:
+  selector: {app.kubernetes.io/name: mongodb}
+  ports:
+    - {name: mongodb, port: 27017, targetPort: mongodb}
+    - {name: metrics, port: 9216, targetPort: metrics}
+---
+# ============================================================== Backend (Node/Express)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-overlay
+  namespace: {{ fullstack_namespace }}
+data:
+  app.js: {{ lookup('ansible.builtin.file', role_path ~ '/files/backend-overlay/app.js') | to_json }}
+  metrics.js: {{ lookup('ansible.builtin.file', role_path ~ '/files/backend-overlay/metrics.js') | to_json }}
+  dbConnection.js: {{ lookup('ansible.builtin.file', role_path ~ '/files/backend-overlay/database/dbConnection.js') | to_json }}
+  reservation.js: {{ lookup('ansible.builtin.file', role_path ~ '/files/backend-overlay/controller/reservation.js') | to_json }}
+  error.js: {{ lookup('ansible.builtin.file', role_path ~ '/files/backend-overlay/middlewares/error.js') | to_json }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: backend, app.kubernetes.io/part-of: fullstack-app}
+spec:
+  replicas: {{ fullstack_backend_replicas }}
+  selector:
+    matchLabels: {app.kubernetes.io/name: backend}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: backend, app.kubernetes.io/part-of: fullstack-app}
+      annotations:
+        # changes when our overlay files change -> pods restart with the new code
+        poc/overlay-checksum: "{{ overlay_checksum }}"
+    spec:
+      initContainers:
+        - name: clone
+          image: {{ git_image }}
+          command: [sh, -c]
+          args:
+            - git clone -q {{ fullstack_repo }} /src && git -C /src checkout -q {{ fullstack_commit }}
+          volumeMounts: [{name: src, mountPath: /src}]
+        - name: install
+          image: {{ node_image }}
+          command: [sh, -c]
+          args:
+            - |
+              set -e
+              cp -r /src/backend/. /app/
+              cp /overlay/app.js /overlay/metrics.js /app/
+              cp /overlay/dbConnection.js /app/database/
+              cp /overlay/reservation.js /app/controller/
+              cp /overlay/error.js /app/middlewares/
+              cd /app
+              npm ci --omit=dev --no-audit --no-fund
+              npm install --no-save --omit=dev --no-audit --no-fund prom-client@{{ prom_client_version }}
+          volumeMounts:
+            - {name: src, mountPath: /src}
+            - {name: app, mountPath: /app}
+            - {name: overlay, mountPath: /overlay}
+          resources:
+            limits: {memory: 512Mi}
+      containers:
+        - name: backend
+          image: {{ node_image }}
+          workingDir: /app
+          command: [node, server.js]
+          env:
+            - {name: PORT, value: "4000"}
+            - {name: MONGO_URI, value: "mongodb://mongodb:27017"}
+            - {name: FRONTEND_URL, value: "http://localhost:{{ fullstack_frontend_nodeport }}"}
+          ports: [{name: http, containerPort: 4000}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts: [{name: app, mountPath: /app}]
+      volumes:
+        - {name: src, emptyDir: {}}
+        - {name: app, emptyDir: {}}
+        - name: overlay
+          configMap: {name: backend-overlay}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: backend}   # the ServiceMonitor selects this label
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: backend}
+  ports:
+    - {name: http, port: 4000, targetPort: http, nodePort: {{ fullstack_backend_nodeport }}}
+---
+# ============================================================== Frontend (React, served by nginx)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-nginx
+  namespace: {{ fullstack_namespace }}
+data:
+  default.conf: |
+    server {
+      listen 80;
+      root /usr/share/nginx/html;
+      # API calls go to the backend: same origin for the browser, no CORS needed
+      location /api/ {
+        proxy_pass http://backend:4000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      }
+      # React Router: unknown paths load the single-page app
+      location / {
+        try_files $uri /index.html;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: frontend, app.kubernetes.io/part-of: fullstack-app}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: frontend}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: frontend, app.kubernetes.io/part-of: fullstack-app}
+    spec:
+      initContainers:
+        - name: clone
+          image: {{ git_image }}
+          command: [sh, -c]
+          args:
+            - git clone -q {{ fullstack_repo }} /src && git -C /src checkout -q {{ fullstack_commit }}
+          volumeMounts: [{name: src, mountPath: /src}]
+        - name: build
+          image: {{ node_image }}
+          command: [sh, -c]
+          args:
+            - |
+              set -e
+              cd /src/frontend
+              # [POC] the form posted to http://localhost:4000/reservation/send, which
+              # does not exist; use the real route through nginx instead.
+              sed -i 's#"http://localhost:4000/reservation/send"#"/api/v1/reservation/send"#' src/components/Reservation.jsx
+              grep -q '"/api/v1/reservation/send"' src/components/Reservation.jsx
+              npm ci --no-audit --no-fund
+              npm run build
+              cp -r dist/. /html/
+          volumeMounts:
+            - {name: src, mountPath: /src}
+            - {name: html, mountPath: /html}
+          resources:
+            limits: {memory: 1Gi}
+      containers:
+        - name: nginx
+          image: {{ nginx_image }}
+          ports: [{name: http, containerPort: 80}]
+          readinessProbe:
+            httpGet: {path: /, port: http}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: html, mountPath: /usr/share/nginx/html}
+            - {name: nginx-conf, mountPath: /etc/nginx/conf.d}
+      volumes:
+        - {name: src, emptyDir: {}}
+        - {name: html, emptyDir: {}}
+        - name: nginx-conf
+          configMap: {name: frontend-nginx}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: frontend}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: frontend}
+  ports:
+    - {name: http, port: 80, targetPort: http, nodePort: {{ fullstack_frontend_nodeport }}}
+---
+# ============================================================== Load generator
+# Steady traffic: page hits plus reservation bookings. Change the mix live:
+#   kubectl -n {{ fullstack_namespace }} set env deploy/loadgen INVALID_PERCENT=40   # more rejected forms (4xx)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadgen-script
+  namespace: {{ fullstack_namespace }}
+data:
+  loadgen.sh: |
+    #!/bin/sh
+    URL="${TARGET_URL:-http://backend:4000}"
+    VALID='{"firstName":"Load","lastName":"Tester","email":"load.tester@example.com","date":"2026-12-24","time":"19:30","phone":"98765432101"}'
+    INVALID='{"firstName":"Lo","email":"not-an-email"}'
+    echo "loadgen -> $URL  invalid=${INVALID_PERCENT:-10}%"
+    while true; do
+      n=$(( $(od -An -N1 -tu1 /dev/urandom) % 100 ))
+      if [ "$n" -lt "${INVALID_PERCENT:-10}" ]; then
+        body="$INVALID"
+      else
+        body="$VALID"
+      fi
+      if [ $(( n % 3 )) -eq 0 ]; then
+        curl -s -o /dev/null -m 15 -X POST -H 'Content-Type: application/json' -d "$body" "$URL/api/v1/reservation/send" || true
+      else
+        curl -s -o /dev/null -m 15 "$URL/" || true
+      fi
+      sleep "${SLEEP_SECONDS:-0.3}"
+    done
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: {{ fullstack_namespace }}
+  labels: {app.kubernetes.io/name: loadgen, app.kubernetes.io/part-of: fullstack-app}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: loadgen}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: loadgen, app.kubernetes.io/part-of: fullstack-app}
+    spec:
+      containers:
+        - name: loadgen
+          image: {{ loadgen_image }}
+          command: [sh, /scripts/loadgen.sh]
+          env:
+            - {name: INVALID_PERCENT, value: "10"}
+            - {name: SLEEP_SECONDS, value: "0.3"}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts: [{name: script, mountPath: /scripts}]
+      volumes:
+        - name: script
+          configMap: {name: loadgen-script}
+---
+# ============================================================== ServiceMonitors
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: backend
+  namespace: {{ fullstack_namespace }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: backend}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      # Set explicitly: this cluster's Prometheus defaults to a 1s scrape timeout,
+      # and mongodb_exporter subtracts 1s from it, leaving 0s -> mongodb_up=0.
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mongodb
+  namespace: {{ fullstack_namespace }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: mongodb}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+      # Set explicitly: this cluster's Prometheus defaults to a 1s scrape timeout,
+      # and mongodb_exporter subtracts 1s from it, leaving 0s -> mongodb_up=0.
+      scrapeTimeout: 10s
+---
+# ============================================================== Alert rules
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: fullstack-app
+  namespace: {{ fullstack_namespace }}
+  labels: {{ prometheus_rule_labels | to_json }}
+spec:
+  groups:
+    - name: fullstack-app
+      rules:
+        - alert: ReservationAppDown
+          expr: sum(kube_deployment_status_replicas_available{namespace="{{ fullstack_namespace }}", deployment="backend"}) == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: "Reservation backend has no ready pods"
+            description: "Deployment backend in {{ fullstack_namespace }} has 0 available replicas for 2 minutes."
+        - alert: ReservationAppHighErrorRate
+          expr: |
+            sum(rate(http_request_duration_seconds_count{namespace="{{ fullstack_namespace }}", status_code=~"5.."}[5m]))
+              /
+            sum(rate(http_request_duration_seconds_count{namespace="{{ fullstack_namespace }}"}[5m]))
+              > 0.05
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: "Reservation backend error rate above 5%"
+            description: "{{ '{{' }} $value | humanizePercentage {{ '}}' }} of requests return 5xx."
+        - alert: ReservationAppHighLatency
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_request_duration_seconds_bucket{namespace="{{ fullstack_namespace }}"}[5m]))
+            ) > 0.5
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: "Reservation backend p95 response time above 500 ms"
+            description: "p95 latency is {{ '{{' }} $value | humanizeDuration {{ '}}' }}."
+        - alert: ReservationDatabaseDown
+          expr: (max(mongodb_up{namespace="{{ fullstack_namespace }}"}) == 0) or absent(mongodb_up{namespace="{{ fullstack_namespace }}"})
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: "Reservation database (MongoDB) is down"
+            description: "mongodb_exporter reports MongoDB unreachable, or the exporter itself is gone."
+        - alert: ReservationAppLostDatabase
+          expr: min(mongodb_connection_up{namespace="{{ fullstack_namespace }}"}) == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: "Reservation backend is not connected to MongoDB"
+            description: "At least one backend pod reports no database connection; bookings will fail."

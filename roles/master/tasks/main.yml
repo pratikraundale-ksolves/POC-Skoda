@@ -1,0 +1,104 @@
+---
+# kubeadm init + Calico + kubeconfig + the join command for the workers.
+
+- name: Is the control plane already initialised?
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: admin_conf
+
+- name: Write the kubeadm config
+  ansible.builtin.template:
+    src: kubeadm-config.yaml.j2
+    dest: /etc/kubernetes/kubeadm-config.yaml
+    mode: "0600"
+
+- name: Run kubeadm init (first run only, takes a few minutes)
+  ansible.builtin.command: kubeadm init --config /etc/kubernetes/kubeadm-config.yaml
+  when: not admin_conf.stat.exists
+  changed_when: true
+
+# ------------------------------------------------- kubectl for the SSH user
+- name: Find the SSH user's home directory
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ ansible_user | default('ubuntu') }}"
+
+- name: Create ~/.kube for the SSH user
+  ansible.builtin.file:
+    path: "{{ kube_home }}/.kube"
+    state: directory
+    owner: "{{ ansible_user | default('ubuntu') }}"
+    mode: "0700"
+  vars:
+    kube_home: "{{ getent_passwd[ansible_user | default('ubuntu')][4] }}"
+
+- name: Copy admin kubeconfig so the SSH user can run kubectl
+  ansible.builtin.copy:
+    src: /etc/kubernetes/admin.conf
+    dest: "{{ kube_home }}/.kube/config"
+    remote_src: true
+    owner: "{{ ansible_user | default('ubuntu') }}"
+    mode: "0600"
+  vars:
+    kube_home: "{{ getent_passwd[ansible_user | default('ubuntu')][4] }}"
+
+# ------------------------------------------------------------------ Calico
+# Only (re)apply the manifest when Calico is missing or at another version.
+# Re-applying the stock manifest on every run removed the two settings below
+# and so restarted calico-node on every node at each run.
+- name: Find the installed Calico version
+  ansible.builtin.command: >-
+    kubectl -n kube-system get daemonset calico-node
+    -o jsonpath={.spec.template.spec.containers[0].image}
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: calico_image
+  changed_when: false
+  failed_when: false
+
+- name: Install / update Calico
+  when: calico_image.rc != 0 or not calico_image.stdout.endswith(':' ~ calico_version)
+  ansible.builtin.command: >-
+    kubectl apply -f
+    https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/calico.yaml
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: calico_apply
+  changed_when: "' created' in calico_apply.stdout or ' configured' in calico_apply.stdout"
+
+# - IP_AUTODETECTION_METHOD: make Calico use the same IP as the kubelet
+#   (node_ip), not whatever NIC it finds first. Matters on multi-NIC VMs.
+# - FELIX_PROMETHEUSMETRICSENABLED: expose Calico metrics on :9091 for the
+#   network-monitoring scenario.
+- name: Configure Calico node IP detection and metrics
+  ansible.builtin.command: >-
+    kubectl -n kube-system set env daemonset/calico-node
+    IP_AUTODETECTION_METHOD=kubernetes-internal-ip
+    FELIX_PROMETHEUSMETRICSENABLED=true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: calico_env
+  changed_when: "'updated' in calico_env.stdout"
+
+- name: Allow normal pods on the master (only if untaint_master is true)
+  ansible.builtin.command: kubectl taint nodes {{ inventory_hostname }} node-role.kubernetes.io/control-plane-
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: untaint
+  when: untaint_master | bool
+  changed_when: "'untainted' in untaint.stdout"
+  failed_when: untaint.rc != 0 and 'not found' not in untaint.stderr
+
+# ----------------------------------------------------- join command for workers
+# Fresh, short-lived token each run. Stored as a fact on the master; the worker
+# role reads it through hostvars, so nothing is copied by hand.
+- name: Create a join command for the workers
+  ansible.builtin.command: kubeadm token create --ttl 1h --print-join-command
+  register: join_cmd
+  changed_when: false
+  no_log: "{{ hide_secrets | bool }}"
+
+- name: Save the join command for the worker play
+  ansible.builtin.set_fact:
+    worker_join_command: "{{ join_cmd.stdout | trim }}"
+  no_log: "{{ hide_secrets | bool }}"

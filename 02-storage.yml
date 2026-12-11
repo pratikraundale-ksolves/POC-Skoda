@@ -1,0 +1,22 @@
+---
+# Step 2: storage layer for PersistentVolumes.
+#   ansible-playbook 02-storage.yml
+#
+# 1) On every node that can run pods, prepare the volume directory
+#    (format + mount the spare data disk if `storage_data_disk` is set).
+# 2) On the master, install local-path-provisioner and make `local-path`
+#    the default StorageClass. Each PVC then becomes a directory on the
+#    node where its pod is scheduled.
+
+- name: Prepare the volume directory on nodes that run pods
+  # The role skips the master unless untaint_master is true (no pods run there).
+  hosts: k8s_cluster
+  become: true
+  roles:
+    - storage_node
+
+- name: Install local-path-provisioner as the default StorageClass
+  hosts: k8s_master
+  become: true
+  roles:
+    - local_path

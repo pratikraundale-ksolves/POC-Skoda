@@ -1,0 +1,78 @@
+# Stress test: push the reservation backend past what it can handle.
+#
+#   kubectl apply -f stress-test.yaml            # start (about 20 min, stops on its own)
+#   kubectl -n fullstack-app logs -f -l job-name=stress-test --max-log-requests=2
+#   kubectl -n fullstack-app delete job stress-test   # stop early
+#
+# 2 k6 pods, each ramping 0 -> 400 virtual users with no pause between requests
+# (up to 800 concurrent users in total). 75% page hits, 25% bookings
+# (90% of bookings valid, 10% invalid).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: stress-test-script
+  namespace: fullstack-app
+data:
+  stress.js: |
+    import http from "k6/http";
+
+    const BASE = "http://backend:4000";
+    const VALID = JSON.stringify({firstName: "Stress", lastName: "Tester", email: "stress@example.com",
+                                  date: "2026-12-24", time: "19:30", phone: "98765432101"});
+    const INVALID = JSON.stringify({firstName: "St", email: "bad"});
+    const HEADERS = {headers: {"Content-Type": "application/json"}, timeout: "10s"};
+
+    export const options = {
+      discardResponseBodies: true,
+      stages: [
+        {duration: "2m", target: 50},    // warm-up
+        {duration: "3m", target: 150},   // heavy
+        {duration: "3m", target: 400},   // beyond capacity
+        {duration: "11m", target: 400},  // hold, long enough for the 10-min latency alert
+        {duration: "1m", target: 0},     // ramp down
+      ],
+    };
+
+    export default function () {
+      if (Math.random() < 0.75) {
+        http.get(`${BASE}/`, {timeout: "10s"});
+      } else {
+        http.post(`${BASE}/api/v1/reservation/send`, Math.random() < 0.9 ? VALID : INVALID, HEADERS);
+      }
+    }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: stress-test
+  namespace: fullstack-app
+spec:
+  parallelism: 2
+  completions: 2
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800        # hard stop after 30 min, whatever happens
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: stress-test}
+    spec:
+      restartPolicy: Never
+      affinity:                      # one k6 pod per worker
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app.kubernetes.io/name: stress-test}
+      containers:
+        - name: k6
+          image: docker.io/grafana/k6:1.8.3
+          args: [run, --quiet, /scripts/stress.js]
+          resources:
+            requests: {cpu: 250m, memory: 128Mi}
+            limits: {memory: 768Mi}
+          volumeMounts: [{name: script, mountPath: /scripts}]
+      volumes:
+        - name: script
+          configMap: {name: stress-test-script}

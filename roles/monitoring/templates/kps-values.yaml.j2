@@ -1,0 +1,82 @@
+# kube-prometheus-stack values, rendered by Ansible (roles/monitoring).
+# Change settings in inventory/group_vars/all.yml, not in the rendered file.
+
+prometheus:
+  service:
+    type: NodePort
+    nodePort: {{ prometheus_nodeport }}
+  prometheusSpec:
+    retention: {{ prometheus_retention }}
+    retentionSize: {{ prometheus_retention_size }}
+    # Pick up ServiceMonitors / PodMonitors / rules / probes from ANY namespace,
+    # not only ones labelled for this Helm release. Needed for the sample app
+    # and our own alert rules later.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    resources:
+      requests:
+        cpu: 200m
+        memory: 1Gi
+      limits:
+        memory: 3Gi
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ storage_class }}
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: {{ prometheus_storage_size }}
+
+alertmanager:
+  service:
+    type: NodePort
+    nodePort: {{ alertmanager_nodeport }}
+  alertmanagerSpec:
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ storage_class }}
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: {{ alertmanager_storage_size }}
+  # Receivers (e-mail / MS Teams) are added in the alerting phase.
+
+grafana:
+  admin:
+    existingSecret: grafana-admin       # created by Ansible, password never in this file
+    userKey: admin-user
+    passwordKey: admin-password
+  persistence:
+    enabled: true
+    type: pvc
+    storageClassName: {{ storage_class }}
+    size: {{ grafana_storage_size }}
+  service:
+    type: NodePort
+    nodePort: {{ grafana_nodeport }}
+  defaultDashboardsTimezone: browser
+  # Our own dashboards are ConfigMaps labelled grafana_dashboard="1" (in any
+  # namespace). The grafana_folder annotation puts them in a named folder.
+  sidecar:
+    dashboards:
+      folderAnnotation: grafana_folder
+      provider:
+        foldersFromFilesStructure: true
+
+# Control-plane scraping. These work because roles/master binds the metrics
+# endpoints to 0.0.0.0 (see kubeadm-config.yaml.j2). Chart defaults already
+# match kubeadm's ports; stated here so it's obvious what is scraped.
+kubeEtcd:
+  service:
+    port: 2381
+    targetPort: 2381
+kubeControllerManager:
+  enabled: true      # https :10257
+kubeScheduler:
+  enabled: true      # https :10259
+kubeProxy:
+  enabled: true      # http  :10249

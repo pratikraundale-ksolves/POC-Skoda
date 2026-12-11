@@ -1,0 +1,8 @@
+---
+# Profile for SMALL lab VMs (e.g. AWS t2.medium: 2 vCPU, 4 GB RAM, 20 GB disk).
+# NOT for the client: the proposal sizes workers at 8 vCPU / 16 GB / +100 GB.
+#   ansible-playbook site.yml -e @inventory/lab-small-vms.yml -e grafana_admin_password='...'
+preflight_min_mem_mb_worker: 3500     # default 7000 (8 GB workers)
+prometheus_storage_size: 6Gi          # default 20Gi; the whole disk is only 20 GB
+prometheus_retention_size: 5GB        # default 18GB; must stay below the volume size
+prometheus_retention: 7d              # default 15d

@@ -1,0 +1,121 @@
+---
+# OS preparation shared by master and workers.
+
+- name: Set the hostname to the inventory name (becomes the Kubernetes node name)
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+  when: set_hostname | bool
+
+- name: Make every node resolvable by name on every other node
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} K8S POC NODES (managed by Ansible)"
+    block: |
+      {% for host in groups['k8s_cluster'] %}
+      {{ hostvars[host]['node_ip'] }} {{ host }}
+      {% endfor %}
+
+# ---------------------------------------------------------------- swap
+- name: Turn swap off now
+  ansible.builtin.command: swapoff -a
+  when: ansible_facts['swaptotal_mb'] | int > 0
+  changed_when: true
+
+- name: Keep swap off after reboot (comment it out in /etc/fstab)
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#].*\sswap\s+.*)$'
+    replace: '# \1'
+
+# ------------------------------------------------- kernel modules + sysctl
+- name: Load kernel modules on boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k8s.conf
+    mode: "0644"
+    content: |
+      overlay
+      br_netfilter
+
+- name: Load kernel modules now
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: [overlay, br_netfilter]
+
+- name: Kernel networking settings required by Kubernetes
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/k8s.conf
+    reload: true
+  loop: "{{ settings | dict2items }}"
+  vars:
+    settings:
+      net.bridge.bridge-nf-call-iptables: 1
+      net.bridge.bridge-nf-call-ip6tables: 1
+      net.ipv4.ip_forward: 1
+
+# ------------------------------------------------------------ containerd
+- name: Install packages needed to add apt repositories
+  ansible.builtin.apt:
+    name: [apt-transport-https, ca-certificates, curl, gnupg]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create apt keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Download Docker repo GPG key (containerd.io is published there)
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    mode: "0644"
+
+- name: Add Docker apt repository
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [arch={{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}
+      signed-by=/etc/apt/keyrings/docker.asc]
+      https://download.docker.com/linux/ubuntu {{ ansible_facts['distribution_release'] }} stable
+    filename: docker
+    state: present
+
+- name: Install containerd
+  ansible.builtin.apt:
+    name: containerd.io
+    state: present
+    update_cache: true
+
+# The package ships a config with the CRI plugin DISABLED, which breaks kubeadm.
+# Write containerd's full default config with SystemdCgroup turned on. The file
+# is only rewritten (and containerd restarted) when the content actually changes.
+- name: Read containerd's default config
+  ansible.builtin.command: containerd config default
+  register: containerd_default
+  changed_when: false
+
+- name: Make sure the default config still has the SystemdCgroup switch
+  ansible.builtin.assert:
+    that: "'SystemdCgroup = false' in containerd_default.stdout"
+    fail_msg: "containerd config format changed: 'SystemdCgroup = false' not found. Check the containerd version."
+    quiet: true
+
+- name: Write /etc/containerd/config.toml (CRI on, systemd cgroups)
+  ansible.builtin.copy:
+    dest: /etc/containerd/config.toml
+    mode: "0644"
+    content: "{{ containerd_default.stdout | replace('SystemdCgroup = false', 'SystemdCgroup = true') }}\n"
+  notify: Restart containerd
+
+- name: Enable and start containerd
+  ansible.builtin.service:
+    name: containerd
+    state: started
+    enabled: true
+
+- name: Apply a containerd restart now if the config changed (before kubeadm runs)
+  ansible.builtin.meta: flush_handlers

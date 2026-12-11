@@ -1,0 +1,10 @@
+# Real inventories (VM IPs, users, key paths): commit only the *.example files
+inventory/*.ini
+!inventory/*.ini.example
+# Secrets
+.vault_pass*
+secrets.yml
+*.pem
+*.key
+# Ansible noise
+*.retry

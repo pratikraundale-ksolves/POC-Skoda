@@ -1,0 +1,15 @@
+---
+# Everything in one go (after each step has been tested on its own):
+#   ansible-playbook site.yml -e grafana_admin_password='...'
+- name: Step 1 - Kubernetes cluster (kubeadm, containerd, Calico)
+  ansible.builtin.import_playbook: 01-kubernetes.yml
+- name: Step 2 - Storage layer (local-path, optional data disks)
+  ansible.builtin.import_playbook: 02-storage.yml
+- name: Step 3 - Prometheus, Grafana, Alertmanager (Helm)
+  ansible.builtin.import_playbook: 03-monitoring.yml
+- name: Step 4 - Sample app (podinfo + Redis) with metrics
+  ansible.builtin.import_playbook: 04-sample-app.yml
+- name: Step 5 - Reservation app (Node.js + MongoDB) with metrics
+  ansible.builtin.import_playbook: 05-fullstack-app.yml
+- name: Step 6 - Overview dashboard (machines, cluster, application)
+  ansible.builtin.import_playbook: 06-overview-dashboard.yml

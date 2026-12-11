@@ -1,0 +1,269 @@
+# Sample application for the POC, rendered by Ansible (roles/sample_app).
+#
+#   loadgen ──HTTP──► podinfo (2 pods) ──cache──► redis (+ redis_exporter sidecar)
+#                        │ /metrics                    │ :9121/metrics
+#                        ▼                             ▼
+#               ServiceMonitor podinfo        ServiceMonitor redis   ──► Prometheus
+#
+# Change settings in inventory/group_vars/all.yml, not in the rendered file.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ sample_app_namespace }}
+---
+# ============================================================== Redis ("database")
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+  namespace: {{ sample_app_namespace }}
+spec:
+  storageClassName: {{ storage_class }}
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ redis_storage_size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: {{ sample_app_namespace }}
+  labels: {app.kubernetes.io/name: redis, app.kubernetes.io/part-of: sample-app}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}          # one pod at a time on the RWO volume
+  selector:
+    matchLabels: {app.kubernetes.io/name: redis}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: redis, app.kubernetes.io/part-of: sample-app}
+    spec:
+      containers:
+        - name: redis
+          image: {{ redis_image }}
+          args: ["--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+          ports: [{name: redis, containerPort: 6379}]
+          readinessProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 192Mi}
+          volumeMounts: [{name: data, mountPath: /data}]
+        # Sidecar: turns Redis INFO into Prometheus metrics on :9121/metrics
+        - name: redis-exporter
+          image: {{ redis_exporter_image }}
+          env: [{name: REDIS_ADDR, value: "redis://localhost:6379"}]
+          ports: [{name: metrics, containerPort: 9121}]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: redis-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {{ sample_app_namespace }}
+  labels: {app.kubernetes.io/name: redis}
+spec:
+  selector: {app.kubernetes.io/name: redis}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+    - {name: metrics, port: 9121, targetPort: metrics}
+---
+# ============================================================== podinfo (the app)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: podinfo
+  namespace: {{ sample_app_namespace }}
+  labels: {app.kubernetes.io/name: podinfo, app.kubernetes.io/part-of: sample-app}
+spec:
+  replicas: {{ podinfo_replicas }}
+  selector:
+    matchLabels: {app.kubernetes.io/name: podinfo}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: podinfo, app.kubernetes.io/part-of: sample-app}
+    spec:
+      containers:
+        - name: podinfo
+          image: {{ podinfo_image }}
+          command:
+            - ./podinfo
+            - --port=9898
+            - --level=info
+            - --cache-server=redis://redis:6379
+          ports: [{name: http, containerPort: 9898}]
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: podinfo
+  namespace: {{ sample_app_namespace }}
+  labels: {app.kubernetes.io/name: podinfo}   # the ServiceMonitor selects this label
+spec:
+  type: NodePort                              # open http://<node-ip>:{{ podinfo_nodeport }} in a browser
+  selector: {app.kubernetes.io/name: podinfo}
+  ports:
+    - {name: http, port: 9898, targetPort: http, nodePort: {{ podinfo_nodeport }}}
+---
+# ============================================================== load generator
+# Steady traffic so the dashboard has data. Inject problems live, e.g.:
+#   kubectl -n {{ sample_app_namespace }} set env deploy/loadgen ERROR_PERCENT=20
+#   kubectl -n {{ sample_app_namespace }} set env deploy/loadgen SLOW_PERCENT=30
+#   kubectl -n {{ sample_app_namespace }} set env deploy/loadgen ERROR_PERCENT=0 SLOW_PERCENT=0
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadgen-script
+  namespace: {{ sample_app_namespace }}
+data:
+  loadgen.sh: |
+    #!/bin/sh
+    URL="${TARGET_URL:-http://podinfo:9898}"
+    echo "loadgen -> $URL  error=${ERROR_PERCENT:-0}%  slow=${SLOW_PERCENT:-0}%"
+    while true; do
+      n=$(( $(od -An -N1 -tu1 /dev/urandom) % 100 ))
+      err=${ERROR_PERCENT:-0}
+      slow=$(( err + ${SLOW_PERCENT:-0} ))
+      if [ "$n" -lt "$err" ]; then path=/status/500
+      elif [ "$n" -lt "$slow" ]; then path=/delay/1
+      else
+        case $(( n % 4 )) in
+          0) path=/ ;;
+          1) path=/api/info ;;
+          2) path=/cache/key-$(( n % 10 )) ;;
+          *) path=/version ;;
+        esac
+      fi
+      curl -s -o /dev/null -m 5 "$URL$path" || true
+      # write to the cache now and then, so Redis sees writes as well as reads
+      if [ $(( n % 10 )) -eq 0 ]; then
+        curl -s -o /dev/null -m 5 -X POST -d "value-$n" "$URL/cache/key-$(( n % 10 ))" || true
+      fi
+      sleep "${SLEEP_SECONDS:-0.2}"
+    done
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: {{ sample_app_namespace }}
+  labels: {app.kubernetes.io/name: loadgen, app.kubernetes.io/part-of: sample-app}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: loadgen}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: loadgen, app.kubernetes.io/part-of: sample-app}
+    spec:
+      containers:
+        - name: loadgen
+          image: {{ loadgen_image }}
+          command: [sh, /scripts/loadgen.sh]
+          env:
+            - {name: ERROR_PERCENT, value: "0"}
+            - {name: SLOW_PERCENT, value: "0"}
+            - {name: SLEEP_SECONDS, value: "0.2"}
+          resources:
+            requests: {cpu: 20m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts: [{name: script, mountPath: /scripts}]
+      volumes:
+        - name: script
+          configMap: {name: loadgen-script}
+---
+# ============================================================== ServiceMonitors
+# "Scrape every Service with this label, on this named port, at this path."
+# The Prometheus Operator turns these into Prometheus scrape config.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: podinfo
+  namespace: {{ sample_app_namespace }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: podinfo}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: redis
+  namespace: {{ sample_app_namespace }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: redis}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+---
+# ============================================================== Alert rules
+# The application alerts from the alerting-scenarios doc. Probe and scrape
+# traffic (/metrics, /healthz, /readyz) is excluded from the error/latency maths.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sample-app
+  namespace: {{ sample_app_namespace }}
+spec:
+  groups:
+    - name: sample-app
+      rules:
+        - alert: AppDown
+          expr: sum(kube_deployment_status_replicas_available{namespace="{{ sample_app_namespace }}", deployment="podinfo"}) == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: "Sample app has no ready pods"
+            description: "Deployment podinfo in {{ sample_app_namespace }} has 0 available replicas for 2 minutes."
+        - alert: AppHighErrorRate
+          expr: |
+            sum(rate(http_request_duration_seconds_count{namespace="{{ sample_app_namespace }}", status=~"5..", path!~"metrics|healthz|readyz"}[5m]))
+              /
+            sum(rate(http_request_duration_seconds_count{namespace="{{ sample_app_namespace }}", path!~"metrics|healthz|readyz"}[5m]))
+              > 0.05
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: "Sample app error rate above 5%"
+            description: "{{ '{{' }} $value | humanizePercentage {{ '}}' }} of requests return 5xx."
+        - alert: AppHighLatency
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_request_duration_seconds_bucket{namespace="{{ sample_app_namespace }}", path!~"metrics|healthz|readyz"}[5m]))
+            ) > 0.5
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: "Sample app p95 response time above 500 ms"
+            description: "p95 latency is {{ '{{' }} $value | humanizeDuration {{ '}}' }}."
+        - alert: AppDatabaseDown
+          expr: (redis_up{namespace="{{ sample_app_namespace }}"} == 0) or absent(redis_up{namespace="{{ sample_app_namespace }}"})
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: "Sample app database (Redis) is down"
+            description: "redis_exporter reports Redis unreachable, or the exporter itself is gone."
